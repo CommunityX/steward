@@ -2,12 +2,17 @@
  * Dashboard surface for the mining module.
  *
  * Owns the Mining tab: `side` is the settings column (module switch, delay,
- * pause threshold, build queue, licence and buff counts, buff breaker) and
- * `render` is the per-deposit table over all deposit types in
- * S.core.deposits.types() order. Stone/Marble/Granite have no mine, so they
- * form the managed MASONS sub-table, which only picks a buff: steward never
- * builds masons, but it does buff them. Their Active count reads the mason
- * building.
+ * pause threshold, the special-mines-only pause switch, build queue, licence
+ * and buff counts, buff breaker) and `render` is the per-deposit table over
+ * all deposit types in S.core.deposits.types() order. Stone/Marble/Granite
+ * have no mine, so they form the managed MASONS sub-table, which only picks
+ * a buff: steward never builds masons, but it does buff them. Their Active
+ * count reads the mason building.
+ *
+ * The counts read the module's own building list (buildingsOf), so special
+ * mines on a type's deposits count in Active, the buffed status, the card
+ * meta, the tile line and "Buffed now". The Active cell names them apart as
+ * "regular + n special".
  *
  * The Buff choice lists the production buffs the game offers for the
  * building (S.core.buffs.buildingBuffs). A stored buff that is no longer
@@ -40,13 +45,44 @@
         return h.shown('mining', readSettings(), { deposits: 'fields' });
     }
 
+    // The buildings the module works on for this type: the module's own
+    // list, so the counts match what buff and pause see. Callers catch.
+    // The deposits come from the module's quiet read, so drawing never
+    // waits or warns.
+    function typeBuildings(info) {
+        if (!buildingOf(info)) return [];
+        if (!S.core.buildings || !S.core.buildings.byName) return [];
+        var of = S.modules.mining.buildingsOf;
+        if (typeof of !== 'function') return [];
+        var quiet = S.modules.mining.quietDeposits;
+        return of(info, typeof quiet === 'function' ? quiet(info) : null);
+    }
+
     function activeCount(info) {
-        if (!info) return 0;
-        var n = info.mineName || info.masonName;
-        if (!n) return 0;
-        if (!S.core.buildings || !S.core.buildings.byName) return 0;
-        try { return S.core.buildings.byName(n).length; }
+        try { return typeBuildings(info).length; }
         catch (e) { return 0; }
+    }
+
+    // How many of activeCount are special mines (always 0 for a mason).
+    function specialCount(info) {
+        if (!info || !info.mineName) return 0;
+        try {
+            var list = typeBuildings(info);
+            var c = 0;
+            for (var i = 0; i < list.length; i++) {
+                if (S.core.deposits.mineKind(info.name, S.core.buildings.name(list[i])) ===
+                        S.MineKind.Special) c++;
+            }
+            return c;
+        } catch (e) { return 0; }
+    }
+
+    // The Active cell: the plain count, or "regular + n special" when the
+    // type has special mines, so they are not mistaken for regular ones.
+    function activeText(info, count) {
+        var n = specialCount(info);
+        if (n <= 0) return count;
+        return (count - n) + ' + ' + n + ' special';
     }
 
     // Core reads for the Buff column. Each is read at call time, and a
@@ -70,10 +106,8 @@
 
     // Buildings of this type with a production buff running now.
     function buffedCount(info) {
-        var n = buildingOf(info);
-        if (!n || !S.core.buildings || !S.core.buildings.byName) return 0;
         try {
-            var list = S.core.buildings.byName(n);
+            var list = typeBuildings(info);
             var c = 0;
             for (var i = 0; i < list.length; i++) {
                 if (S.core.buildings.hasProductionBuff(list[i]) === true) c++;
@@ -222,6 +256,12 @@
                 ns: 'mining', path: 'pauseThreshold', value: thresholdOf(s),
                 unit: 'units', label: 'Pause threshold'
             })));
+        $card.append(h.field('Pause special mines only',
+            'Industrial, arctic, spooky, endless',
+            h.toggle({
+                ns: 'mining', path: 'pauseSpecialOnly', checked: s.pauseSpecialOnly === true,
+                label: 'Pause special mines only'
+            })));
         $side.append($card);
 
         var counts = readQueueCounts();
@@ -330,7 +370,7 @@
             write: function (next) { updateDeposit(h, name, { targetLevel: next }); }
         });
         return [label, flag('build'), flag('upgrade'), level, flag('pause'),
-                buffCell(h, info, cfg), count];
+                buffCell(h, info, cfg), activeText(info, count)];
     }
 
     // One row of the mason table: masons are only buffed.
