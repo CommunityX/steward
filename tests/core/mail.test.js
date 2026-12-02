@@ -362,6 +362,47 @@ t.test('dismiss is held while the mail window is open or unreadable, and refused
     assert.strictEqual(b.M.sentOf(DISMISS).length, 0);
 });
 
+t.test('windowOpen reads the mail window\'s IsVisible() first', function () {
+    var b = dismissBoot();
+    var r;
+
+    b.M.setWindow({ IsVisible: function () { return true; } });
+    r = b.api.windowOpen();
+    assert.strictEqual(r.state, 'ok');
+    assert.strictEqual(r.value, true);
+    assert.strictEqual(b.M.run(b.api.dismiss([1])).reason, b.api.HELD);
+
+    b.M.setWindow({ IsVisible: function () { return false; } });
+    r = b.api.windowOpen();
+    assert.strictEqual(r.state, 'ok');
+    assert.strictEqual(r.value, false);
+
+    b.M.setWindow({
+        IsVisible: function () { return false; },
+        IsOpen: function () { return true; },
+        visible: true,
+        stage: {}
+    });
+    assert.strictEqual(b.api.windowOpen().value, false, 'IsVisible wins over the older shapes');
+
+    b.M.setWindow({
+        IsVisible: function () { throw new Error('boom'); },
+        IsOpen: function () { return false; }
+    });
+    r = b.api.windowOpen();
+    assert.strictEqual(r.state, 'unreadable');
+    assert.ok(String(r.why).indexOf('mail window threw') !== -1);
+    assert.strictEqual(b.M.run(b.api.dismiss([1])).reason, b.api.WINDOW_UNREADABLE);
+
+    b.M.setWindow({ IsVisible: function () { return 1; } });
+    assert.strictEqual(b.api.windowOpen().value, true);
+
+    b.M.setWindow({ IsVisible: true, visible: false });
+    assert.strictEqual(b.api.windowOpen().value, false, 'a non-function IsVisible is ignored');
+
+    assert.strictEqual(b.M.sentOf(DISMISS).length, 0);
+});
+
 t.test('dismiss refuses wrong kinds, uncollectable, unknown and bad ids', function () {
     var b = dismissBoot();
     b.M.setWindow({ visible: false });
@@ -379,6 +420,16 @@ t.test('dismiss refuses wrong kinds, uncollectable, unknown and bad ids', functi
     assert.strictEqual(reason(b.api.dismiss(many)), b.api.BAD_IDS);
     b.M.missing['com.bluebyte.tso.util::MailUtils'] = true;
     assert.strictEqual(reason(b.api.dismiss([1])), b.api.COLLECT_CHECK_MISSING);
+    assert.strictEqual(b.M.sentOf(DISMISS).length, 0);
+});
+
+t.test('dismiss refuses a player mail (type 0) and sends nothing', function () {
+    var b = boot();
+    b.M.prime([b.M.mail(1, 6), b.M.mail(4, 0)]);
+    b.H.clearLogs();
+    b.M.setWindow({ visible: false });
+    assert.strictEqual(b.M.run(b.api.dismiss([4])).reason, b.api.WRONG_KIND);
+    assert.strictEqual(b.M.run(b.api.dismiss([1, 4])).reason, b.api.WRONG_KIND);
     assert.strictEqual(b.M.sentOf(DISMISS).length, 0);
 });
 
@@ -632,6 +683,8 @@ t.test('kindOf maps known types, others are Unknown; typesOf is a copy', functio
     assert.strictEqual(b.api.kindOf(1), K.Trade);
     assert.strictEqual(b.api.kindOf(5), K.TradeResult);
     assert.strictEqual(b.api.kindOf(23), K.Invite);
+    assert.strictEqual(b.api.kindOf(0), K.Player);
+    assert.strictEqual(b.api.typesOf(K.Player).join(','), '0');
     assert.strictEqual(b.api.kindOf(99), K.Unknown);
     assert.strictEqual(b.api.kindOf(null), K.Unknown);
     var l = b.api.typesOf(K.TradeResult);
