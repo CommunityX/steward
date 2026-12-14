@@ -65,11 +65,11 @@
     // Each function returns null when the host hasn't set a value, so callers
     // can chain falsy checks cleanly.
     //
-    // Explorer defaults: the host keys explDefTaskByType by the kind's
-    // GetType() number and stores each value, like explDefTask, in its select's
-    // option format '<taskId>,<subTaskId>'. Both explorer accessors return
-    // [taskId, subTaskId] or null. The geologist twins below still use the
-    // older plain-number check.
+    // Specialist defaults: the host keys explDefTaskByType and
+    // geoDefTaskByType by the kind's GetType() number and stores each value,
+    // like explDefTask and geoDefTask, in its select's option format
+    // '<taskId>,<subTaskId>'. All four accessors return [taskId, subTaskId]
+    // or null.
 
     // Parse the host's '<taskId>,<subTaskId>' option value. '0' is the host's
     // "no default" option and an untouched setting is the number 0; both, and
@@ -82,16 +82,21 @@
         return [parseInt(parts[0], 10), parseInt(parts[1], 10)];
     }
 
-    // A kind without its own key falls back to the global in the host, so a
-    // missing key returns null and the caller chains on.
-    function explDefTaskByType(kind) {
-        var ms = hostMainSettings();
-        if (!ms || typeof kind !== 'number' || !isFinite(kind)) return null;
-        var map = ms.explDefTaskByType;
+    // Shared by the explorer and geologist readers: the host keys both per-kind
+    // maps by the kind's GetType() number, valued '<taskId>,<subTaskId>'. A kind
+    // without its own key falls back to the global in the host, so a missing
+    // key returns null and the caller chains on.
+    function defTaskByType(map, kind) {
+        if (typeof kind !== 'number' || !isFinite(kind)) return null;
         if (!map || typeof map !== 'object') return null;
         var key = String(kind);
         if (!Object.prototype.hasOwnProperty.call(map, key)) return null;
         return parseTaskPair(map[key]);
+    }
+
+    function explDefTaskByType(kind) {
+        var ms = hostMainSettings();
+        return ms ? defTaskByType(ms.explDefTaskByType, kind) : null;
     }
 
     function explDefTaskGlobal() {
@@ -99,33 +104,31 @@
         return ms ? parseTaskPair(ms.explDefTask) : null;
     }
 
-    function geoDefTaskByName(name) {
+    function geoDefTaskByType(kind) {
         var ms = hostMainSettings();
-        if (!ms || !name) return null;
-        if (ms.geoDefTaskByType && typeof ms.geoDefTaskByType[name] === 'number') {
-            return ms.geoDefTaskByType[name];
-        }
-        return null;
+        return ms ? defTaskByType(ms.geoDefTaskByType, kind) : null;
     }
 
     function geoDefTaskGlobal() {
         var ms = hostMainSettings();
-        if (!ms) return null;
-        return typeof ms.geoDefTask === 'number' ? ms.geoDefTask : null;
+        return ms ? parseTaskPair(ms.geoDefTask) : null;
     }
 
-    // Folder the host's own battle-template dialog opens in. Mirrors
+    // Folder the host's own template dialog of a module opens in. Mirrors
     // SaveLoadTemplate.getLastDir + getRealPath (host 0-common.js) for the
-    // 'battle' module, without its final documentsDirectory fallback: the
-    // caller picks its own default. Returns a path string or null.
-    function battleTemplateDir() {
+    // module ('battle', 'expl', 'geo'), without its final documentsDirectory
+    // fallback: the caller picks its own default. Returns a path string or
+    // null, and null for a module that is not a non-empty string.
+    function templateDir(module) {
+        if (typeof module !== 'string' || module === '') return null;
+        var settingName = module + 'lastDir';
         var lastDir = null;
         try {
             if (typeof settings !== 'undefined' && settings && typeof settings.read === 'function') {
-                lastDir = settings.read('battlelastDir');
+                lastDir = settings.read(settingName);
             }
         } catch (e) {
-            S.kernel.warn('host', 'settings.read(battlelastDir) threw: ' + e);
+            S.kernel.warn('host', 'settings.read(' + settingName + ') threw: ' + e);
             lastDir = null;
         }
         var ms = hostMainSettings();
@@ -151,10 +154,11 @@
         menuStyle:          menuStyle,
         explDefTaskByType:  explDefTaskByType,
         explDefTaskGlobal:  explDefTaskGlobal,
-        geoDefTaskByName:   geoDefTaskByName,
+        geoDefTaskByType:   geoDefTaskByType,
         geoDefTaskGlobal:   geoDefTaskGlobal,
+        parseTaskPair:      parseTaskPair,
         isAvailable:        isAvailable,
-        battleTemplateDir:  battleTemplateDir
+        templateDir:        templateDir
     };
 
 }(Steward));

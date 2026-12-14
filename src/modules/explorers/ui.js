@@ -5,11 +5,16 @@
  * table of every explorer (`render`). The settings column also holds the
  * "Searches per kind" table: one row per explorer kind (host GetType) with
  * its allowed searches, edited in one open row at a time and saved with the
- * dashboard's Save. The per-explorer override map is still hand-edited in
- * settings.json; the "Show in log" button dumps the current state (kind
- * sets, overrides, idle/busy counts, the task each explorer would get) to
- * the log so users can see what dispatches will look like before turning
- * the module on.
+ * dashboard's Save. The Mode dropdown switches between Auto and Template,
+ * and the Template field imports a client explorer template into the
+ * buffer (previewed row by row, stored with Save). The per-explorer
+ * override map is still hand-edited in settings.json; "Save as template"
+ * writes it back out in the client's template format, and the "Show in
+ * log" button dumps the current state (mode, template, kind sets,
+ * overrides, idle/busy counts, the task each explorer would get) to the
+ * log so users can see what dispatches will look like before turning the
+ * module on. The live table, the log dump and the dispatcher all take the
+ * task from the module's own pick, so what is shown is what is sent.
  */
 
 (function (S) {
@@ -65,6 +70,10 @@
                      Object.keys((typeof mainSettings !== 'undefined' && mainSettings &&
                                   mainSettings.explDefTaskByType) || {}).length);
 
+        var tt = S.core.specialists.templates;
+        S.kernel.log('explorers', 'mode:', tt.modeLabel(s.mode),
+                     '  template:', tt.summary(s.template));
+
         var c = S.core.specialists;
         var read = listExplorers();
         if (!read.has) {
@@ -88,23 +97,23 @@
                 taskLabels(row.tasks) + ' | event season: ' + (row.events ? 'yes' : 'no') + ' | ' + row.source);
         }
 
-        // Per explorer: the task the module would send next.
+        // Per explorer: the task the module would send next, from the
+        // module's own pick against one event read for the whole dump.
+        var ctx = c.activeEventContext();
         for (var j = 0; j < explorers.length; j++) {
             var spec = explorers[j];
             var name = c.name(spec) || '?';
-            var override = c.namedOverride(s.overrides, name);
+            var picked = S.modules.explorers.pick(spec, ctx);
             var what;
-            if (override) {
-                what = c.taskLabel(override) || override;
-            } else {
-                var choice = c.chooseTask(spec);
-                if (choice.idle) what = 'idle (no allowed search can be sent)';
-                else what = (choice.task ? c.taskLabel(choice.task) : '?') + (choice.restricted ? ' (restricted)' : '');
-            }
+            if (picked.idle) what = 'idle (no allowed search can be sent)';
+            else what = (picked.task ? (c.taskLabel(picked.task) || picked.task) : '?') +
+                (picked.choice && picked.choice.restricted ? ' (restricted)' : '');
+            var why = '';
+            if (picked.source === S.TaskSource.Override) why = '(override: ' + picked.task + ')';
+            else if (picked.source === S.TaskSource.Template) why = '(template)';
             S.kernel.log('explorers',
                 '  [' + statusWord(c.status(spec)) + ']',
-                name, '->', what,
-                override ? ('(override: ' + override + ')') : '');
+                name, '->', what, why);
         }
         S.kernel.ui.notify('Explorer state dumped to log.');
     }
@@ -445,6 +454,123 @@
         return Object.keys((s && s.overrides) || {}).length;
     }
 
+    // ---------------------------------------------------------------
+    // Mode and imported template.
+    // ---------------------------------------------------------------
+
+    // The last import of this tab draw, with every row it read (kept and
+    // skipped). The buffer only holds the kept entries, so this is what lets
+    // the preview list the skipped rows until Save, Discard or a redraw.
+    var pendingImport = null;
+
+    // The pending import, while the buffer still holds the template it put
+    // there; a Discard or a later edit of `template` ends the preview.
+    function livePending(h) {
+        if (!pendingImport) return null;
+        return h.get('explorers', 'template') === pendingImport.template ? pendingImport : null;
+    }
+
+    // Preview rows of a pending import: every row of the file, in file order.
+    function pendingRows(p) {
+        var tt = S.core.specialists.templates;
+        var rows = [];
+        for (var i = 0; i < p.result.rows.length; i++) {
+            var r = p.result.rows[i];
+            var who = r.name || r.key;
+            rows.push([
+                { text: who, title: r.key },
+                r.label ? r.label : { text: '—', cls: 'steward-muted' },
+                r.skip === null ? 'kept' : { text: tt.skipText(r.skip), cls: 'steward-warn' }
+            ]);
+        }
+        return rows;
+    }
+
+    // Rows of the stored (or buffered) template. An entry whose explorer is
+    // no longer owned is marked so; the dispatcher never reaches it.
+    // A partly read list leaves an absent entry unsettled, not "not owned".
+    function storedRows(h, entries, read) {
+        var c = S.core.specialists;
+        var tt = c.templates;
+        var rows = [];
+        var keys = Object.keys(entries);
+        for (var j = 0; j < keys.length; j++) {
+            var e = entries[keys[j]] || {};
+            var o = tt.entryOwner(read.r, keys[j]);
+            var spec = o.spec;
+            var who = (spec && c.name(spec)) || e.name || e.key || keys[j];
+            var state;
+            if (!spec && !o.settled) state = { text: h.READING, cls: 'steward-muted' };
+            else if (!spec) state = { text: 'not owned', cls: 'steward-warn' };
+            else if (!c.knownTask(e.task)) state = { text: 'unknown task', cls: 'steward-warn' };
+            else state = 'owned';
+            rows.push([
+                { text: who, title: e.key || keys[j] },
+                c.knownTask(e.task) ? (c.taskLabel(e.task) || e.task) : { text: '—', cls: 'steward-muted' },
+                state
+            ]);
+        }
+        return rows;
+    }
+
+    // The Template field and its preview table, redrawn in its own holder.
+    function templateBlock(h, redraw) {
+        var tt = S.core.specialists.templates;
+        var pending = livePending(h);
+        var tpl = h.shown('explorers', readSettings()).template;
+        var $b = $('<div>');
+
+        var $import = h.button('Import…', {
+            size: 'sm',
+            title: 'Read a client explorer template (F3 file); Save keeps it',
+            onClick: function () {
+                tt.importFile(S.SpecialistType.Explorer, 'explorers', function (r) {
+                    if (!r || !r.ok) {
+                        S.kernel.ui.notify('Template not imported: ' + ((r && r.why) || 'unknown error'));
+                        return;
+                    }
+                    var imported = { file: r.file, at: r.at, entries: r.entries };
+                    h.set('explorers', 'template', imported);
+                    pendingImport = { template: imported, result: r };
+                    S.kernel.ui.notify(r.kept + ' entries ready, ' + r.skipped + ' skipped - Save to keep');
+                    redraw();
+                });
+            }
+        });
+        var $txt = $('<span>').text(tt.summary(tpl));
+        if (h.isChanged('explorers', 'template')) $txt.addClass('steward-dirty');
+        $b.append(h.field('Template', 'Used in mode Template, after per-explorer overrides',
+            $('<span>').append($txt).append(' ').append($import), { wide: true, wrap: true }));
+
+        var rows;
+        if (pending) rows = pendingRows(pending);
+        else if (Object.keys(tt.entries(tpl)).length) rows = storedRows(h, tt.entries(tpl), listExplorers());
+        else return $b;
+
+        $b.append(h.table({
+            cols: [
+                { label: 'Explorer', width: '40%' },
+                { label: 'Task',     width: '35%' },
+                { label: 'State',    width: '25%' }
+            ],
+            rows: rows,
+            emptyText: 'The template has no entries.'
+        }));
+        return $b;
+    }
+
+    // Writes the by-name overrides as a client template file.
+    function saveTemplate() {
+        S.core.specialists.templates.saveExplorers(readSettings().overrides, 'explorers', function (r) {
+            if (!r || !r.ok) {
+                S.kernel.ui.notify('Template not saved: ' + ((r && r.why) || 'unknown error'));
+                return;
+            }
+            S.kernel.ui.notify(r.file + ': ' + S.kernel.text.plural(r.written.length, 'explorer') +
+                ' written' + (r.skipped.length ? ', ' + r.skipped.length + ' skipped (see log)' : ''));
+        });
+    }
+
     function side($side, h) {
         // The buffer starts from the stored settings so edits count as changes.
         h.baseline('explorers', readSettings());
@@ -474,6 +600,24 @@
                 selected: s.defaultTask || '',
                 write: function (val) { h.set('explorers', 'defaultTask', val || null); }
             }), { wrap: true }));
+        // Template sends each explorer its imported template task (after a
+        // by-name override, paused while a treasure event drops items);
+        // Auto ignores the template.
+        $card.append(h.field('Mode', 'Template: explorers with a template entry get its task',
+            h.dropdown(S.core.specialists.templates.modeOptions(), {
+                ns: 'explorers', path: 'mode',
+                selected: S.core.specialists.templates.mode(s.mode)
+            })));
+        // A fresh draw of the tab ends an import preview; the buffer still
+        // holds the imported template until Save or Discard.
+        pendingImport = null;
+        var $tpl = $('<div>');
+        $card.append($tpl);
+        function redrawTemplate() {
+            $tpl.empty().append(templateBlock(h, redrawTemplate));
+            h.fit();
+        }
+        $tpl.append(templateBlock(h, redrawTemplate));
         // An editor pick redraws only the kinds block, inside its own
         // holder so the rest of the card stays. The dashboard sizes the
         // fill after the first draw, h.fit() after each later one.
@@ -490,13 +634,17 @@
         $card.append(h.field('Per-explorer overrides',
             overrideCount(s) + ' have a fixed task (edited in settings.json)',
             $('<span>').append(h.now()).append(' ').append(
-                h.button('Show in log', { size: 'sm', onClick: showOverrides })),
+                h.button('Show in log', { size: 'sm', onClick: showOverrides })).append(' ').append(
+                h.button('Save as template', {
+                    size: 'sm',
+                    title: 'Write the saved overrides of owned explorers as a client template file',
+                    onClick: saveTemplate
+                })),
             { wide: true, wrap: true }));
         $side.append($card);
     }
 
     function render($main, h) {
-        var s = h.settings('explorers');
         var c = S.core.specialists;
         var $slot = $('<div>');
         $main.append($slot);
@@ -507,9 +655,11 @@
             var pass = {};
             var read = listExplorers();
             var explorers = read.list;
-            var overrides = (s && s.overrides) || {};
+            // One event read per draw, so every row is judged against the
+            // same event state, as one dispatch pass is.
+            var ctx = c.activeEventContext();
             var rows = [];
-            var busy = 0, idle = 0, ov = 0, rs = 0;
+            var busy = 0, idle = 0, ov = 0, rs = 0, tp = 0;
 
             for (var i = 0; i < explorers.length; i++) {
                 var spec = explorers[i];
@@ -517,20 +667,23 @@
                 var st = c.status(spec);
                 var isIdle = (st === S.SpecialistStatus.Idle);
                 var isUnknown = (st === S.SpecialistStatus.Unknown);
-                var ovTask = c.namedOverride(overrides, name);
-                var hasOv = !!ovTask;
-                // The module sends a by-name override as is; every other
-                // explorer gets the kind-aware choice, so this column shows
-                // the task that would be sent.
-                var choice = hasOv ? null : c.chooseTask(spec);
+                // The module's own pick (override, then template, then the
+                // kind-aware choice), so this column shows the task that
+                // would be sent.
+                var picked = S.modules.explorers.pick(spec, ctx);
+                var hasOv = picked.source === S.TaskSource.Override;
+                var isTp = picked.source === S.TaskSource.Template;
+                var choice = picked.choice;
                 var isRs = !!(choice && choice.restricted);
                 if (isIdle) idle++;
                 else if (!isUnknown) busy++;
                 if (hasOv) ov++;
+                if (isTp) tp++;
                 if (isRs) rs++;
                 if (filter === 'busy' && (isIdle || isUnknown)) continue;
                 if (filter === 'idle' && !isIdle) continue;
                 if (filter === 'ov' && !hasOv) continue;
+                if (filter === 'tpl' && !isTp) continue;
                 if (filter === 'rs' && !isRs) continue;
 
                 var portrait = c.portraitTag(spec, null, pass);
@@ -545,14 +698,15 @@
                     if (ct) current = c.taskLabel(ct);
                 }
                 var $next;
-                if (choice && choice.idle) {
+                if (picked.idle) {
                     $next = $('<span>', { 'class': 'steward-muted' }).text('no allowed search can be sent')
                         .attr('title', 'allowed: ' + taskLabels(choice.set) + ' (player level or skill)');
                 } else {
-                    var nt = hasOv ? ovTask : choice.task;
+                    var nt = picked.task;
                     var next = nt ? (c.taskLabel(nt) || String(nt)) : '?';
                     $next = $('<span>').text(next).attr('title', next);
                     if (hasOv) $next.append(' ').append(h.badge('tag', 'override'));
+                    else if (isTp) $next.append(' ').append(h.badge('tag', 'template'));
                     else if (isRs) $next.append(' ').append(h.badge('tag', 'restricted'));
                 }
 
@@ -585,8 +739,10 @@
                 { id: 'idle', label: 'Idle ' + idle },
                 { id: 'ov',   label: 'Overrides ' + ov }
             ];
-            // Shown while any explorer is restricted, and while it is the
-            // picked filter so the pick can still be seen and left.
+            // The Template and Restricted chips are shown while any explorer
+            // counts, and while one is the picked filter so the pick can
+            // still be seen and left.
+            if (tp || filter === 'tpl') chipItems.push({ id: 'tpl', label: 'Template ' + tp });
             if (rs || filter === 'rs') chipItems.push({ id: 'rs', label: 'Restricted ' + rs });
             $card.append(h.chips(chipItems, filter, function (id) { filter = id; draw(); }));
             $card.append(h.table({
@@ -626,6 +782,11 @@
         var lines = [$line, 'Default task: ' + taskLabelFor(s.defaultTask)];
         var rc = restrictedCount(S.core.specialists.indexKinds(read.list), shownKinds(h));
         if (rc.kinds) lines.push(S.kernel.text.plural(rc.kinds, 'kind') + ' restricted');
+        var tt = S.core.specialists.templates;
+        if (tt.mode(s.mode) === S.SpecialistMode.Template) {
+            lines.push('Mode: ' + tt.modeLabel(s.mode) + ' (' +
+                S.kernel.text.plural(Object.keys(tt.entries(s.template)).length, 'entry', 'entries') + ')');
+        }
         return [{
             title: 'Explorers',
             icon: '⌖',
