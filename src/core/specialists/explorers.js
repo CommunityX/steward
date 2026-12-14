@@ -5,8 +5,10 @@
  * the explorer family. Mirrors the layout of `core/specialists/geologists.js`.
  *
  * What lives here:
- *   - treasureTaskTable / applySkills / allSpecSkills — task durations +
- *     skill-aware items/hour scoring used by bestTaskForEvent
+ *   - treasureTaskTable / applySkills / allSpecSkills — task durations,
+ *     present rolls on the live event's tables and trait bonus rolls
+ *   - pickEventRateIndex — the event pick: best items/hour, or a task
+ *     within EVENT_BONUS_BAND of it with more trait bonus rolls
  *   - biasFromTrait + classifyEffect / classifyEntry / familyForEffect —
  *     trait-skill scoring documented in docs/traits/EXPLORER.md
  *   - timeBonusOf / eventTaskRates — per-variant event items/hour, shared
@@ -14,7 +16,12 @@
  *   - estimateEventItems(nowMs) — approximate event items per hour, per
  *     day and until the item-drop phase ends, best variant per explorer
  *   - familyFromBias / pickAdventureSubtask / bestTaskForEvent /
- *     activeEventContext / forceTreasureOnEventsEnabled / userDefaultTask
+ *     activeEventContext / forceTreasureOnEventsEnabled /
+ *     eventBeatsHostDefaultEnabled / userDefaultTask
+ *   - isEventTreasureTask / eventTreasureAllowed / eventRoutingOn /
+ *     eventTreasurePick — the event routing: while a treasure event drops
+ *     items, an explorer without a user override is sent only on an event
+ *     treasure search it can run
  *   - pickTask — the trait-aware explorer routing (precedence chain
  *     described inline)
  *   - KIND_HINTS / kindHint / normalizeKindTasks / kindSettingFrom /
@@ -50,12 +57,17 @@
     // docs/traits/EXPLORER.md "Trait-private drop tables".
     var LOVELY_TOKEN = '_Lovely';
 
-    var EVENT_TREASURE_BOOST = 1000;  // > any plausible adventure score (~4)
+    // Trait bonus rolls (buffs, books) cannot be priced in presents, and a
+    // plain explorer's presents/hour differs by under 2% between Medium and
+    // Prolonged, so during an event a task within this fraction of the best
+    // rate that adds bonus rolls wins.
+    var EVENT_BONUS_BAND = 0.10;
 
-    // Build the live treasure-task table. taskId=1 family. Skips
-    // (4=Erudite, 5=BeanACollada) since the event-aware optimiser doesn't
-    // include them in the comparison — autoTSO matches this exclusion at
-    // user_auto.js:4439.
+    // Build the live treasure-task table. taskId=1 family. Keeps only the
+    // event treasure searches (isEventTreasureTask): the skill-locked
+    // searches (4=Erudite, 5=BeanACollada) have no event table, so the
+    // event-aware optimiser leaves them out — autoTSO matches this
+    // exclusion at user_auto.js:4439.
     function treasureTaskTable() {
         var out = [];
         // Own walk, not hostRead.list: a throw midway must keep the rows already pushed.
@@ -72,9 +84,8 @@
             for (var i = 0; i < len; i++) {
                 var t = subs[i];
                 if (!t) continue;
-                if (t.subTaskID === 4 || t.subTaskID === 5) continue;
                 var enumVal = S.core.specialists.rawToExplorerTask(1, t.subTaskID);
-                if (!enumVal) continue;
+                if (!enumVal || !isEventTreasureTask(enumVal)) continue;
                 out.push({
                     enumVal:          enumVal,
                     subTaskID:        t.subTaskID,
@@ -88,18 +99,30 @@
         return out;
     }
 
-    // Apply an explorer's skills to a task's (duration, lootMultiplier).
-    // Mirrors autoTSO calculateDailyItems (user_auto.js:4441-4461). A skill
-    // entry's level_vector[level-1] holds an array of skillDef effects;
-    // each effect targets either ALL tasks (empty type_string) or a
-    // specific 'FindTreasure<TaskType>' task. Modifiers we honour:
+    // Apply an explorer's skills to a task: { duration, rolls, bonusRolls }.
+    // Follows autoTSO calculateDailyItems (user_auto.js:4441-4461) for the
+    // duration. A skill entry's level_vector[level-1] holds an array of
+    // skillDef effects; each effect targets either ALL tasks (empty
+    // type_string) or a specific 'FindTreasure<TaskType>' task. Modifiers
+    // we honour:
     //   - 'searchtime' → either replaces duration (value !== 0) or applies
     //     duration = duration * multiplier + adder
-    //   - 'changeloottablerolls' → take MAX of multipliers
-    function applySkills(task, allSkills) {
+    //   - 'changeloottablerolls' (typed effects only; an empty type_string
+    //     adds no rolls) →
+    //       rolls: present rolls on `eventCode`'s tables. The largest
+    //       multiplier of the effects that reach the event's standard
+    //       table (default 1) plus their adders × chance, floored at 0,
+    //       plus the adders × chance on the event's Lovely table, floored
+    //       at 0. Lovely is kept apart because her standard event table
+    //       carries add=-1 while her Lovely event table carries +1/+2, and
+    //       each table rolls on its own. Without `eventCode` rolls is 1.
+    //       bonusRolls: adders × chance on trait-private tables (buffs,
+    //       books, not presents). They cannot be priced in presents and
+    //       only steer the event pick (pickEventRateIndex).
+    function applySkills(task, allSkills, eventCode) {
         var duration = task.duration;
-        var lootMultiplier = 1;
-        if (!allSkills) return { duration: duration, lootMultiplier: lootMultiplier };
+        var mult = 1, addStd = 0, addLovely = 0, bonus = 0;
+        if (!allSkills) return { duration: duration, rolls: 1, bonusRolls: 0 };
         for (var i = 0; i < allSkills.length; i++) {
             var skill = allSkills[i];
             try {
@@ -121,13 +144,25 @@
                     if (modStr === 'searchtime') {
                         if (eff.value !== 0) duration = eff.value;
                         else                 duration = (duration * (eff.multiplier || 1)) + (eff.adder || 0);
-                    } else if (modStr === 'changeloottablerolls') {
-                        if ((eff.multiplier || 0) > lootMultiplier) lootMultiplier = eff.multiplier;
+                    } else if (modStr === 'changeloottablerolls' && typeStr.length > 0) {
+                        var adder = S.kernel.is.finite(eff.adder) ? eff.adder : 0;
+                        var weighted = adder * effectChance(eff);
+                        if (eventCode) {
+                            var hit = eventTableHit(eff, eventCode);
+                            if (hit === 'standard') {
+                                if (S.kernel.is.finite(eff.multiplier) && eff.multiplier > mult) mult = eff.multiplier;
+                                addStd += weighted;
+                            } else if (hit === 'lovely') {
+                                addLovely += weighted;
+                            }
+                        }
+                        if (adder > 0 && isBonusRollEffect(eff)) bonus += weighted;
                     }
                 }
             } catch (err) { /* skip this skill */ }
         }
-        return { duration: duration, lootMultiplier: lootMultiplier };
+        var rolls = eventCode ? Math.max(0, mult + addStd) + Math.max(0, addLovely) : 1;
+        return { duration: duration, rolls: rolls, bonusRolls: bonus };
     }
 
     // Concat skill tree + dynamic (equipment / buff) skills into one list,
@@ -184,7 +219,8 @@
     // opts.eventBoost: when > 0 AND any event is live, add this constant
     // to the treasure score. Implements the "no adventure during events"
     // rule purely additively — never mutates the host's trait/skill
-    // objects. Wired off `explorers.forceTreasureOnEvents`.
+    // objects. pickTask no longer passes it: its event routing sends
+    // every explorer on an event treasure search before scoring runs.
     // ---------------------------------------------------------------
 
     function familyForEffect(eff) {
@@ -223,24 +259,78 @@
         return 'other';
     }
 
+    // An effect's name_string as a list of trimmed, non-empty entries, and
+    // whether the host cut the list short (it ends long lists with '…').
+    // The marker is stripped; callers decide what a hidden tail means.
+    function nameEntries(eff) {
+        var raw = (eff && eff.name_string) || '';
+        var truncated = raw.indexOf('…') > -1;
+        if (truncated) raw = raw.split('…').join('');
+        raw = raw.replace(/^\s+|\s+$/g, '').replace(/,$/, '');
+        var parts = raw.length ? raw.split(',') : [];
+        var entries = [];
+        for (var i = 0; i < parts.length; i++) {
+            var e = parts[i].replace(/^\s+|\s+$/g, '');
+            if (e) entries.push(e);
+        }
+        return { entries: entries, truncated: truncated };
+    }
+
+    // An effect's chance to fire: a missing or zero chance means always.
+    function effectChance(eff) {
+        return (typeof eff.chance === 'number' && eff.chance) ? eff.chance : 1;
+    }
+
+    // Which of `eventCode`'s loot tables a loot effect reaches: 'standard',
+    // 'lovely' or null. An empty name_string matches by type_string alone,
+    // so it reaches the standard table.
+    function eventTableHit(eff, eventCode) {
+        var n = nameEntries(eff);
+        if (!n.entries.length) return 'standard';
+        var i;
+        for (i = 0; i < n.entries.length; i++) {
+            if (S.core.events.suffixToCode(n.entries[i]) === eventCode) {
+                return n.entries[i].indexOf(LOVELY_TOKEN) > -1 ? 'lovely' : 'standard';
+            }
+        }
+        // The host lists every event once it lists several, and cuts long
+        // lists with '…': a cut list that names another event's table is
+        // taken to reach the live event's matching table too.
+        if (n.truncated) {
+            for (i = 0; i < n.entries.length; i++) {
+                if (S.core.events.suffixToCode(n.entries[i]) !== null) {
+                    return n.entries[i].indexOf(LOVELY_TOKEN) > -1 ? 'lovely' : 'standard';
+                }
+            }
+        }
+        return null;
+    }
+
+    // Whether a loot effect rolls only on trait-private tables (buff and
+    // book tables that never drop presents).
+    function isBonusRollEffect(eff) {
+        var entries = nameEntries(eff).entries;
+        if (!entries.length) return false;
+        var typeTag = eff.type_string || '';
+        for (var i = 0; i < entries.length; i++) {
+            if (classifyEntry(entries[i], typeTag) !== 'trait-private') return false;
+        }
+        return true;
+    }
+
     function classifyEffect(eff) {
         var typeTag = eff.type_string || '';
-        var raw = eff.name_string || '';
-        // Strip the host's truncation marker. We keep going on whatever
-        // is visible; a hidden plain entry would only shift our
-        // classification from event-gated to mixed (more permissive).
-        if (raw.indexOf('…') > -1) raw = raw.split('…').join('');
-        raw = raw.replace(/^\s+|\s+$/g, '').replace(/,$/, '');
-        var entries = raw.length ? raw.split(',') : [];
+        // A truncated list is classified on its visible entries; a hidden
+        // plain entry would only shift the result from event-gated to
+        // mixed (more permissive).
+        var entries = nameEntries(eff).entries;
         if (entries.length === 0) {
             return { mode: 'year-round', events: [] };
         }
         var hasPlain = false, hasLovely = false, hasPrivate = false;
         var events = {};
         for (var i = 0; i < entries.length; i++) {
-            var e = entries[i].replace(/^\s+|\s+$/g, '');
-            if (!e) continue;
-            var c = classifyEntry(e, typeTag);
+            var c = classifyEntry(entries[i], typeTag);
             if      (c === 'plain')         hasPlain = true;
             else if (c === 'lovely')        hasLovely = true;
             else if (c === 'trait-private') hasPrivate = true;
@@ -293,7 +383,7 @@
                 var eff = effs[e];
                 if (!eff) continue;
                 var mod = (eff.modifier_string || '').toLowerCase();
-                var chance = (typeof eff.chance === 'number' && eff.chance) ? eff.chance : 1;
+                var chance = effectChance(eff);
                 var weight = 0;
                 if (LOOT_MODIFIERS[mod]) {
                     var loot = Math.max(eff.adder || 0, (eff.multiplier || 1) - 1) * chance;
@@ -323,8 +413,8 @@
         }
 
         // "No adventure during events" boost — purely additive to OUR
-        // scoring, no host mutation. Caller decides whether to enable
-        // it via the explorers.forceTreasureOnEvents setting.
+        // scoring, no host mutation. Only applied when a caller passes
+        // opts.eventBoost.
         var hasEvent = (activeEvents === 'ANY') ||
                        (!!activeEvents && objectHasAnyKey(activeEvents));
         if (eventBoost > 0 && hasEvent) {
@@ -376,11 +466,13 @@
 
     // Event items per hour for each treasure-search variant this explorer
     // can run during `eventCode`. One entry per task that has a matching
-    // event treasure value: { enumVal, duration, timeBonus, hours, items,
-    // perHour }. `duration` is the skill-adjusted subtask duration in ms
-    // before the time bonus; `hours` divides by the percent time bonus
-    // (ms / (bonus / 100) / 3600000 = ms / bonus / 36000). Same arithmetic
-    // as autoTSO calculateDailyItems. bestTaskForEvent and the event-item
+    // event treasure value: { enumVal, duration, timeBonus, hours, rolls,
+    // bonusRolls, items, perHour }. `duration` is the skill-adjusted subtask
+    // duration in ms before the time bonus; `hours` divides by the percent
+    // time bonus (ms / (bonus / 100) / 3600000 = ms / bonus / 36000), as
+    // autoTSO calculateDailyItems does. `rolls` and `bonusRolls` come from
+    // applySkills; `items` is the task's event value × rolls × the event's
+    // level multiplier. bestTaskForEvent and the event-item
     // estimate both read this list so the dispatch choice and the displayed
     // estimate cannot diverge. Returns [] when host data isn't reachable or
     // the event has no treasure value table.
@@ -406,17 +498,19 @@
         for (var i = 0; i < tasks.length && i < values.length; i++) {
             var t = tasks[i];
             if (allowed && indexOfValue(allowed, t.enumVal) === -1) continue;
-            var applied = applySkills(t, skillList);
+            var applied = applySkills(t, skillList, eventCode);
             var hours = applied.duration / timeBonus / 36000;
             if (!(hours > 0)) continue;
-            var items = values[i] * applied.lootMultiplier * levelMult;
+            var items = values[i] * applied.rolls * levelMult;
             out.push({
-                enumVal:   t.enumVal,
-                duration:  applied.duration,
-                timeBonus: timeBonus,
-                hours:     hours,
-                items:     items,
-                perHour:   items / hours
+                enumVal:    t.enumVal,
+                duration:   applied.duration,
+                timeBonus:  timeBonus,
+                hours:      hours,
+                rolls:      applied.rolls,
+                bonusRolls: applied.bonusRolls,
+                items:      items,
+                perHour:    items / hours
             });
         }
         return out;
@@ -441,13 +535,33 @@
         return best;
     }
 
+    // Index of the task to send during an event: among the entries within
+    // EVENT_BONUS_BAND of the best perHour, the one with the most trait
+    // bonus rolls, then the higher perHour; on a full tie the earlier task
+    // stays. Without bonus rolls this is bestRateIndex's answer. -1 when
+    // empty.
+    function pickEventRateIndex(rates) {
+        var top = bestRateIndex(rates);
+        if (top === -1) return -1;
+        var floor = rates[top].perHour * (1 - EVENT_BONUS_BAND);
+        var best = top;
+        for (var i = 0; i < rates.length; i++) {
+            if (rates[i].perHour < floor) continue;
+            var b = rates[i].bonusRolls || 0;
+            var bb = rates[best].bonusRolls || 0;
+            if (b > bb || (b === bb && rates[i].perHour > rates[best].perHour)) best = i;
+        }
+        return best;
+    }
+
     // Best treasure-search variant for this explorer during a treasure-
-    // event-active context: the enumVal of the highest items/hour entry
-    // of eventTaskRates, limited to `allowed` when given. Returns null when
-    // no rate is computable.
+    // event-active context: the enumVal pickEventRateIndex chooses from
+    // eventTaskRates (best items/hour, or a task within EVENT_BONUS_BAND of
+    // it with more trait bonus rolls), limited to `allowed` when given.
+    // Returns null when no rate is computable.
     function bestTaskForEvent(spec, eventCode, allowed) {
         var rates = eventTaskRates(spec, eventCode, allowed);
-        var idx = bestRateIndex(rates);
+        var idx = pickEventRateIndex(rates);
         return idx === -1 ? null : rates[idx].enumVal;
     }
 
@@ -473,15 +587,18 @@
 
     // Approximate event items the player's explorers bring in while the
     // treasure event's item-drop phase (_Content) runs. Each explorer
-    // counts once, with its single best items/hour variant — summing every
-    // improving variant (as autoTSO's daily-items loop does) overstates the
-    // total. Loot-count adders are not modelled, so callers label the result
-    // as approximate. Returns null when no treasure event is live, else
+    // counts once, with the task the dispatcher would pick for it
+    // (pickEventRateIndex) — summing every improving variant (as autoTSO's
+    // daily-items loop does) overstates the total. Extra loot rolls on the
+    // event's tables are counted; loot-count multipliers are not, so callers
+    // label the result as approximate. Returns null when no treasure event is live, else
     // { code, name, resource, explorers, counted, perHour, perDay, endTime,
     // hoursLeft, untilEnd }; hoursLeft / untilEnd are null when the event's
     // stop date is unknown. nowMs defaults to the current epoch time.
-    // An explorer whose kind is restricted during the event is rated only on
-    // its allowed searches, and not counted when none of them is a treasure
+    // Every explorer is rated on the searches it can run at the player's
+    // level: an unrestricted one on eventTreasureAllowed (the list the pick
+    // rates), one whose kind is restricted during the event only on its
+    // allowed searches, and not counted when none of them is a treasure
     // search it can run.
     function estimateEventItems(nowMs) {
         var ctx = activeEventContext();
@@ -511,16 +628,17 @@
             var rates;
             try {
                 var r = restrictionFor(list[i], ctx);
-                rates = eventTaskRates(list[i], code, r.active ? r.tasks : null);
+                rates = eventTaskRates(list[i], code,
+                    r.active ? r.tasks : eventTreasureAllowed(list[i]));
             } catch (e) { rates = []; }
-            var idx = bestRateIndex(rates);
+            var idx = pickEventRateIndex(rates);
             if (idx === -1) continue;
             counted++;
             perHour += rates[idx].perHour;
             if (!logged) {
                 // Raw host values for a manual unit check (duration in ms,
                 // time bonus in percent).
-                S.kernel.debug('specialists', 'estimateEventItems: first explorer best task',
+                S.kernel.debug('specialists', 'estimateEventItems: first explorer picked task',
                     rates[idx].enumVal, 'duration', rates[idx].duration,
                     'timeBonus', rates[idx].timeBonus);
                 logged = true;
@@ -555,16 +673,30 @@
         };
     }
 
-    // Read the explorers.forceTreasureOnEvents setting. When
-    // true (the default), an active treasure event tells biasFromTrait
-    // to bump the treasure score by EVENT_TREASURE_BOOST so adventure-
-    // biased explorers (Royal, Love Struck, Keener, Nora) join the
-    // treasure dispatch instead of staying on adventures.
+    // Read the explorers.forceTreasureOnEvents setting (Treasure during
+    // events). When true (the default), a treasure event that drops
+    // items turns on the event routing (eventRoutingOn): every explorer,
+    // adventure-biased ones included, goes on an event treasure search
+    // instead of its trait or default task. A host default still wins
+    // when eventBeatsHostDefault is off.
     function forceTreasureOnEventsEnabled() {
         try {
             var s = S.kernel.settings.read('explorers') || {};
             // Default ON when the setting hasn't been written yet.
             return s.forceTreasureOnEvents !== false;
+        } catch (e) { return true; }
+    }
+
+    // Read the explorers.eventBeatsHostDefault setting. When true (the
+    // default) and the event routing is on (eventRoutingOn), the host's
+    // per-type default task (mainSettings.explDefTaskByType) no longer
+    // pulls an explorer off the event treasure searches; when false, a
+    // per-type default the explorer can run still wins, as off-event.
+    function eventBeatsHostDefaultEnabled() {
+        try {
+            var s = S.kernel.settings.read('explorers') || {};
+            // Default ON when the setting hasn't been written yet.
+            return s.eventBeatsHostDefault !== false;
         } catch (e) { return true; }
     }
 
@@ -603,21 +735,94 @@
         return null;
     }
 
-    function pickTask(explorer) {
+    // True for a treasure search that drops event items: a treasure-family
+    // task that needs no explorer skill (Short .. Prolonged). The
+    // skill-locked searches (Erudite, BeanACollada) have no event table and
+    // adventure-zone searches find no treasure. Derived from the core task
+    // requirements (unskilledTasks), so there is no second task list.
+    function isEventTreasureTask(task) {
+        if (taskFamilyOf(task) !== 'treasure') return false;
+        var c = S.core.specialists;
+        if (!c || typeof c.unskilledTasks !== 'function') return false;
+        return indexOfValue(c.unskilledTasks(), task) !== -1;
+    }
+
+    // The event treasure searches `spec` can run now, in the core task
+    // order (longest last). The player's level gates them (availableTasks);
+    // when that leaves none, as when the level is unreadable and reads 0,
+    // every event treasure search is listed and the host refuses a gated
+    // one, as it does without this list. The pick (eventTreasurePick) and
+    // the estimate (estimateEventItems) both rate this list, so they agree.
+    function eventTreasureAllowed(spec) {
+        var c = S.core.specialists;
+        var out = [];
+        var avail = [];
+        try { avail = c.availableTasks(spec) || []; }
+        catch (e) { avail = []; }
+        for (var i = 0; i < avail.length; i++) {
+            if (isEventTreasureTask(avail[i])) out.push(avail[i]);
+        }
+        if (out.length) return out;
+        var all = [];
+        try { all = c.unskilledTasks() || []; }
+        catch (e) { all = []; }
+        for (var j = 0; j < all.length; j++) {
+            if (isEventTreasureTask(all[j])) out.push(all[j]);
+        }
+        return out;
+    }
+
+    // Whether the event routing applies: a treasure event drops items and
+    // Treasure during events (forceTreasureOnEvents) is on. The one gate
+    // for pickTask and restrictionFor.
+    function eventRoutingOn(ctx) {
+        return !!(ctx && ctx.anyTreasureEvent) && forceTreasureOnEventsEnabled();
+    }
+
+    // The event treasure search to send `spec` on during a treasure event:
+    // bestTaskForEvent over eventTreasureAllowed, or the longest allowed
+    // search when no rate is computable (or the rating threw). Null only
+    // when no event treasure search is known; the caller then uses its own
+    // fallback. Never returns a skill-locked or adventure search.
+    function eventTreasurePick(spec, ctx) {
+        var allowed = eventTreasureAllowed(spec);
+        if (!allowed.length) return null;
+        var best = null;
+        try {
+            best = bestTaskForEvent(spec, ctx && ctx.treasureEventCode, allowed);
+        } catch (e) {
+            S.kernel.warn('specialists', 'eventTreasurePick: event eval threw:', e);
+            best = null;
+        }
+        if (best && indexOfValue(allowed, best) !== -1) return best;
+        return allowed[allowed.length - 1];
+    }
+
+    function pickTask(explorer, ctx) {
         // Callers go through chooseTask, which applies the kind's allowed
         // searches (settings `explorers.kinds`) on top of this result.
+        // `ctx` is an activeEventContext(), built here when omitted, so a
+        // caller's pass reads the event state once.
         //
         // Precedence — algorithm wins over host global default for any
         // trait-bearing explorer. Host global only applies to vanilla
         // explorers (no per-type trait, biasFromTrait returns null).
         //
+        //   0. During a treasure event with Treasure during events on
+        //      (eventRoutingOn): the host per-type default (step 1) only
+        //      when explorers.eventBeatsHostDefault is off, else the
+        //      event treasure search with the best rate
+        //      (eventTreasurePick); never a skill search or an adventure.
+        //      Trait family, Erudite/Bean, defaultTask and the host global
+        //      are not overrides during an event and are skipped.
         //   1. mainSettings.explDefTaskByType[<GetType>] — per-type host
         //      override (user explicitly chose, respected whenever the
         //      explorer can run it; a task it cannot run is skipped).
         //   2. Trait-aware family selection via biasFromTrait:
         //        - adventure family → AdventureZoneVeryLong (longest)
         //        - treasure family + treasure-event live → bestTaskForEvent
-        //          (skill-aware items/hour optimisation)
+        //          (best items/hour, or a task within EVENT_BONUS_BAND of
+        //          it with more trait bonus rolls)
         //        - treasure family off-event → Erudite/BeanACollada
         //          when learned, else Prolonged (longest treasure)
         //   3. Vanilla / null-family fallback chain:
@@ -628,17 +833,21 @@
         //
         // Cooldown ("_Shop only, no _Content") is treated as no event
         // by activeEventContext — anyTreasureEvent stays false, the
-        // forceTreasureOnEvents boost stays at 0, and bestTaskForEvent
-        // never runs. Adventure-biased traits stay on adventures.
+        // event routing stays off, and bestTaskForEvent never runs.
+        // Adventure-biased traits stay on adventures.
         var c = S.core.specialists;
         var baseline = S.ExplorerTask.Prolonged;
         if (!explorer) return baseline;
+        if (!ctx) ctx = activeEventContext();
+        var eventRouting = eventRoutingOn(ctx);
 
         // 1. Per-type host override. The host stores the full
         //    (taskId, subTaskId) pair, so it can name a treasure or an
         //    adventure-zone search. A task this explorer cannot run (skill
         //    or level gate) would be refused, so it falls through instead.
-        if (S.kernel.host) {
+        //    During the event routing it yields to step 0 unless the user
+        //    turned eventBeatsHostDefault off.
+        if (S.kernel.host && !(eventRouting && eventBeatsHostDefaultEnabled())) {
             var hostPair = S.kernel.host.explDefTaskByType(c.kind(explorer));
             var fromHostByType = hostPair ? c.rawToExplorerTask(hostPair[0], hostPair[1]) : null;
             if (fromHostByType && c.availableTasks(explorer).indexOf(fromHostByType) !== -1) {
@@ -646,15 +855,15 @@
             }
         }
 
-        // 2. Trait-aware selection. Build the active-event context once
-        //    so we can pass it both to biasFromTrait (for the boost) and
-        //    to bestTaskForEvent (for the items/hour pick).
-        var ctx = activeEventContext();
-        var boost = (ctx.anyTreasureEvent && forceTreasureOnEventsEnabled())
-            ? EVENT_TREASURE_BOOST : 0;
+        // 0. Event routing: an event treasure search only.
+        if (eventRouting) return eventTreasurePick(explorer, ctx);
+
+        // 2. Trait-aware selection. The live events go to biasFromTrait
+        //    (event-gated effects) and to bestTaskForEvent (the items/hour
+        //    pick). No treasure boost: with the event routing on, step 0
+        //    has already returned.
         var family = familyFromBias(explorer, {
-            activeEvents: ctx.events,
-            eventBoost:   boost
+            activeEvents: ctx.events
         });
 
         if (family === 'adventure') {
@@ -662,9 +871,10 @@
         }
 
         if (family === 'treasure') {
-            // On-event: skill-aware items/hour optimisation picks
-            // Short/Medium most of the time (event treasure values
-            // don't scale linearly with duration).
+            // On-event: best items/hour, or a task within
+            // EVENT_BONUS_BAND of it with more trait bonus rolls. Plain
+            // explorers land on Short/Medium most of the time (event
+            // treasure values don't scale linearly with duration).
             if (ctx.anyTreasureEvent) {
                 try {
                     var bestForEvent = bestTaskForEvent(explorer, ctx.treasureEventCode);
@@ -824,8 +1034,13 @@
     // `tasks` the part of it this explorer can run (level and skills), in
     // set order. Inactive for an unknown kind, a kind without a row, or a
     // treasure event when the row does not ask to bind during events.
-    // `ctx` is an activeEventContext(), built here when omitted. Never
-    // throws.
+    // During a treasure event with Treasure during events on
+    // (eventRoutingOn), a suggested ('hint') row is not a user override:
+    // it keeps only its event treasure searches and is inactive when it
+    // has none, so the explorer takes the event pick. `set` still holds
+    // the full row for display; `tasks` only the runnable event searches.
+    // A user row is never filtered. `ctx` is an activeEventContext(),
+    // built here when omitted. Never throws.
     function restrictionFor(spec, ctx) {
         var out = { active: false, source: null, kind: null, set: [], events: false, tasks: [] };
         try {
@@ -840,12 +1055,20 @@
             out.events = row.events;
             if (!ctx) ctx = activeEventContext();
             if (ctx.anyTreasureEvent && row.events !== true) return out;
+            var set = out.set;
+            if (row.source === 'hint' && eventRoutingOn(ctx)) {
+                set = [];
+                for (var k = 0; k < out.set.length; k++) {
+                    if (isEventTreasureTask(out.set[k])) set.push(out.set[k]);
+                }
+                if (!set.length) return out;
+            }
             out.active = true;
             var avail = [];
             try { avail = c.availableTasks(spec) || []; }
             catch (e) { avail = []; }
-            for (var i = 0; i < out.set.length; i++) {
-                if (indexOfValue(avail, out.set[i]) !== -1) out.tasks.push(out.set[i]);
+            for (var i = 0; i < set.length; i++) {
+                if (indexOfValue(avail, set[i]) !== -1) out.tasks.push(set[i]);
             }
         } catch (e) {
             S.kernel.warn('specialists', 'restrictionFor threw:', e);
@@ -859,10 +1082,13 @@
     // (the caller supplies its own fallback). Restricted: the best allowed
     // task, or idle with task null when the explorer can run none of them
     // (`why` 'none') or the choice threw (`why` 'error'). Never throws.
-    // opts.ctx: one activeEventContext() shared by a caller's whole pass.
+    // opts.ctx: one activeEventContext() shared by a caller's whole pass;
+    // pickTask gets the same one. A suggested row's event filter lives in
+    // restrictionFor, so the send-time check and the estimate see it too.
     //
-    // Restricted order: during a treasure event, the allowed treasure task
-    // with the best items/hour; else pickTask's choice when allowed (keeps
+    // Restricted order: during a treasure event, the allowed event treasure
+    // search with the best items/hour, or one within EVENT_BONUS_BAND of it
+    // with more trait bonus rolls; else pickTask's choice when allowed (keeps
     // the trait family, Erudite/Bean preference and the default task); else
     // the longest allowed task of pickTask's family; else the longest
     // allowed task.
@@ -874,7 +1100,7 @@
         var r = restrictionFor(spec, ctx);
         out.kind = r.kind;
         if (!r.active) {
-            try { out.task = pickTask(spec) || null; }
+            try { out.task = pickTask(spec, ctx) || null; }
             catch (e) {
                 S.kernel.warn('specialists', 'chooseTask: pickTask threw:', e);
                 out.task = null;
@@ -896,7 +1122,7 @@
             if (ctx.anyTreasureEvent) {
                 var treasure = [];
                 for (var i = 0; i < tasks.length; i++) {
-                    if (taskFamilyOf(tasks[i]) === 'treasure') treasure.push(tasks[i]);
+                    if (isEventTreasureTask(tasks[i])) treasure.push(tasks[i]);
                 }
                 if (treasure.length) {
                     var best = bestTaskForEvent(spec, ctx.treasureEventCode, treasure);
@@ -904,7 +1130,7 @@
                 }
             }
             var p = null;
-            try { p = pickTask(spec) || null; }
+            try { p = pickTask(spec, ctx) || null; }
             catch (e) { p = null; }
             if (p && indexOfValue(tasks, p) !== -1) { out.task = p; return out; }
             var fam = p ? taskFamilyOf(p) : null;
@@ -939,6 +1165,10 @@
     S.core.specialists.eventTaskRates   = eventTaskRates;
     S.core.specialists.estimateEventItems = estimateEventItems;
     S.core.specialists.taskFamilyOf     = taskFamilyOf;
+    S.core.specialists.isEventTreasureTask  = isEventTreasureTask;
+    S.core.specialists.eventTreasureAllowed = eventTreasureAllowed;
+    S.core.specialists.eventTreasurePick    = eventTreasurePick;
+    S.core.specialists.activeEventContext   = activeEventContext;
     S.core.specialists.KIND_HINTS       = KIND_HINTS;
     S.core.specialists.kindHint         = kindHint;
     S.core.specialists.normalizeKindTasks = normalizeKindTasks;
@@ -947,6 +1177,5 @@
     S.core.specialists.restrictionFor   = restrictionFor;
     S.core.specialists.chooseTask       = chooseTask;
     S.core.specialists.taskAllowed      = taskAllowed;
-    S.core.specialists.activeEventContext = activeEventContext;
 
 }(Steward));
