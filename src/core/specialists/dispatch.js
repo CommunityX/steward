@@ -45,7 +45,7 @@
             // Specialists expose GetUniqueID() returning a dUniqueID, read
             // once. Callers use it for identity; a send builds a fresh id
             // from its parts.
-            return S.kernel.hostRead.call(spec, 'GetUniqueID', null, null);
+            return S.core.specialists.specUid(spec);
         } catch (e) { /* fall through */ }
         return null;
     }
@@ -111,16 +111,17 @@
     function recall(spec, responder) {
         if (!spec) return false;
         try {
-            var task = (typeof spec.GetTask === 'function') ? spec.GetTask() : null;
+            var task = S.core.specialists.specTask(spec);
             if (!task) {
                 S.kernel.warn('specialists', 'recall: specialist has no current task');
                 return false;
             }
-            if (typeof task.Retreat !== 'function') {
+            var retreat = S.kernel.hostRead.fn(task, 'Retreat');
+            if (!retreat) {
                 S.kernel.warn('specialists', 'recall: task has no Retreat method');
                 return false;
             }
-            task.Retreat();
+            retreat.call(task);
             // Retreat is purely client-side state-machine; responder will
             // never fire from here. Logged for parity with send().
             if (responder && typeof responder.onResponse !== 'function') {

@@ -70,8 +70,9 @@
     function produceableDefs() {
         try {
             var defs = game.def('BuffSystem::cBuff');
-            if (!defs || typeof defs.GetProduceableBuffDefinitions !== 'function') return null;
-            return S.kernel.hostRead.list(defs.GetProduceableBuffDefinitions(game.gi));
+            var f = S.kernel.hostRead.fn(defs, 'GetProduceableBuffDefinitions');
+            if (!f) return null;
+            return S.kernel.hostRead.list(f.call(defs, game.gi));
         } catch (e) {
             S.kernel.warn('production', 'GetProduceableBuffDefinitions threw:', e);
             return null;
@@ -264,8 +265,9 @@
     // Cost lines [{ name, amount }] of a definition's GetCosts_vector, or null
     // when unreadable.
     function costLines(holder) {
-        if (!holder || typeof holder.GetCosts_vector !== 'function') return null;
-        var vec = S.kernel.hostRead.list(holder.GetCosts_vector());
+        var f = S.kernel.hostRead.fn(holder, 'GetCosts_vector');
+        if (!f) return null;
+        var vec = S.kernel.hostRead.list(f.call(holder));
         if (!vec) return null;
         var out = [];
         for (var i = 0; i < vec.length; i++) {
@@ -399,11 +401,11 @@
         return Math.max(0, sum - free);
     }
 
+    // buildings.grid is the one reader of a building's GetGrid; the try covers
+    // the productionBuilding read, which can throw.
     function buildingGrid(q) {
         try {
-            var b = q.productionBuilding;
-            if (!b || typeof b.GetGrid !== 'function') return null;
-            var g = b.GetGrid();
+            var g = S.core.buildings.grid(q.productionBuilding);
             return typeof g === 'number' ? g : null;
         } catch (e) {
             return null;
