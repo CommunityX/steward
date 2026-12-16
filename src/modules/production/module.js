@@ -74,7 +74,10 @@
  * breaker. The buff engine keeps its own breaker and grid holds the same
  * way. The order hold is set right before the send and cleared when the
  * order is verified or refused, so an order the queue drops after it went
- * out (leaving home) still holds the building for 30 min. Breakers, holds
+ * out (leaving home) still holds the building for 30 min. An unseen order
+ * whose entry shows up while its hold stands is taken as verified then:
+ * the hold is cleared, the breaker verified and the rider buff queued.
+ * Breakers, holds
  * and the placed set are memory only, so a script reload resets them.
  *
  * Off (enabled false) stops only this module's own work: its queued
@@ -126,6 +129,7 @@
     });
 
     var holds         = {};   // building name -> order hold until, on the order breaker clock
+    var lateSeen      = {};   // building name -> unseen order still watched while its hold stands
     var completeHolds = {};   // type -> completion hold until, on the order breaker clock
     var placed        = {};   // 'type|item' -> true for entries this module placed this session
     var unproducible  = {};   // building name -> the item last said to be not producible
@@ -305,6 +309,52 @@
     function enqueue(ctx, name, params) {
         ctx.queued++;
         S.kernel.queue.add(name, params, ctx.queued === 1 ? 0 : ctx.delay);
+    }
+
+    // The steps of a verified order, shared by the in-time verify and a
+    // late one. The buff waits for the verify because only then does the
+    // building have work to buff; queueBuff says where it is queued.
+    function orderSeen(name, type, item, grid, buff, queueBuff) {
+        orderBreaker.verify(name);
+        delete holds[name];
+        delete lateSeen[name];
+        placed[type + '|' + item] = true;
+        if (buff) queueBuff('production.buff', [grid, name, buff, 0]);
+    }
+
+    // An unseen order can land after the observation window. While its
+    // hold stands, the core's own check of that order runs each pass; once
+    // the entry shows, the order counts as verified then. A record whose
+    // hold ran out or was replaced ends here.
+    function tryLate(s, ctx) {
+        // The rider buff claims its grid, a cap slot and a stock unit the
+        // way the other buff paths do: the released entry heads the queue
+        // of a building that still reads unbuffed, so without the claim the
+        // reapply phase of this same pass would buff that grid a second
+        // time. A grid already claimed or a spent cap skips the rider; the
+        // reapply of a later pass covers the building then.
+        var queueBuff = function (n, p) {
+            var grid = p[0];
+            var buff = p[2];
+            if (ctx.assigned[grid] || !(ctx.buffs < buffCap(s))) return;
+            ctx.assigned[grid] = true;
+            ctx.buffs++;
+            var stock = has(ctx.buffStock, buff) ? ctx.buffStock[buff] : S.core.buffs.stock(buff, '');
+            if (typeof stock === 'number') ctx.buffStock[buff] = stock - 1;
+            enqueue(ctx, n, p);
+        };
+        for (var name in lateSeen) {
+            if (!has(lateSeen, name)) continue;
+            var rec = lateSeen[name];
+            if (holds[name] !== rec.until || !orderHeld(name)) {
+                delete lateSeen[name];
+                continue;
+            }
+            if (rec.def.check(rec.base) === true) {
+                S.kernel.log('production', rec.def.label, 'seen late — releasing', name);
+                orderSeen(name, rec.type, rec.item, rec.grid, rec.buff, queueBuff);
+            }
+        }
     }
 
     function tryComplete(s, ctx, names) {
@@ -583,6 +633,9 @@
         try { names = queueNames(); }
         catch (e) { S.kernel.warn('production', 'queueNames threw:', e); }
 
+        // First, so a released hold is gone before standing plans orders.
+        try { tryLate(s, ctx); }
+        catch (e0) { S.kernel.error('production', 'late check threw:', e0); }
         try { tryComplete(s, ctx, names); }
         catch (e1) { S.kernel.error('production', 'complete phase threw:', e1); }
         try { tryStanding(s, ctx, names); }
@@ -626,6 +679,7 @@
         // try-again.
         def.retries = 0;
         var mine = false;   // true while this attempt owns holds[name]
+        var sentBase;       // the queue read the send was made against
         if (typeof def.send === 'function') {
             var send = def.send;
             // The hold is in place before the host call, so an attempt the
@@ -637,7 +691,9 @@
                     return S.core.actions.NOT_SENT;
                 }
                 holds[name] = clock() + ORDER_HOLD_MS;
+                delete lateSeen[name];   // a new order replaces an older watch
                 mine = true;
+                sentBase = base;
                 var res = send(base);
                 if (res === S.core.actions.NOT_SENT) {
                     delete holds[name];
@@ -650,20 +706,24 @@
         function onDone(r) {
             var R = S.ActionResult;
             if (r.status === R.Verified) {
-                orderBreaker.verify(name);
-                delete holds[name];
-                placed[type + '|' + item] = true;
-                // Only now does the building have work to buff. This runs
-                // inside a queued action, so the kernel files the buff under
-                // this module: it stays cancellable and keeps it busy.
-                if (buff) S.kernel.queue.add('production.buff', [grid, name, buff, 0], delayOf());
+                // This runs inside a queued action, so the kernel files the
+                // buff under this module: it stays cancellable and keeps it busy.
+                orderSeen(name, type, item, grid, buff, function (n, p) {
+                    S.kernel.queue.add(n, p, delayOf());
+                });
             } else if (r.status === R.Failed && r.unseen) {
                 holds[name] = clock() + ORDER_HOLD_MS;
                 orderBreaker.miss();
                 S.kernel.warn('production', r.label, 'was not seen in the queue — holding', name);
+                if (mine && typeof def.check === 'function') {
+                    lateSeen[name] = { def: def, base: sentBase, until: holds[name],
+                                       type: type, item: item, grid: grid, buff: buff };
+                }
             } else if (r.status === R.Failed) {
                 holds[name] = clock() + ORDER_HOLD_MS;
+                delete lateSeen[name];
             } else if (r.status === R.Refused) {
+                delete lateSeen[name];
                 // A refusal never leaves behind a hold this attempt put;
                 // an older hold of another attempt stays.
                 if (mine) delete holds[name];
@@ -801,6 +861,7 @@
     P.orderBreaker  = orderBreaker;
     P.buffEngine    = buffEngine;
     P.orderHolds    = function () { return holds; };
+    P.lateSeen      = function () { return lateSeen; };
     P.completeHolds = function () { return completeHolds; };
     P.isPlaced      = function (type, item) { return placed[type + '|' + item] === true; };
     P.ownedByMining = ownedByMining;
