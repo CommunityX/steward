@@ -188,6 +188,20 @@
             S.kernel.text.minText(t - b.since) + (spec ? busyDetail(spec) : ''));
     }
 
+    // An order the earlier script instance sent in its last seconds shows on
+    // the general only when the server answers, so right after a reload he
+    // still reads idle at the star and could be placed a second time. This
+    // instance holds star placement until READ_LAG_MS after its first pass,
+    // the time a verified effect may take to read. A fresh client needs no
+    // hold, and each reload holds at most once. Only the steps that place
+    // generals from the star call this; true means the pass waits.
+    function reloadHold(r) {
+        var age = st().takeoverAge();
+        if (age === null || age >= READ_LAG_MS) return false;
+        waitBusy(r, null, 'script reloaded, waiting for orders sent before it to show');
+        return true;
+    }
+
     // The one wording of what the game shows for a busy general, shared by
     // the busy line and the busy gate refresh line: the task, then
     // GetRemainingTime and GetGeneralState as the client returns them, each
@@ -396,6 +410,25 @@
         return null;
     }
 
+    // The grid the key's general is moving to, or null when he has no Move
+    // task. His grid read stays at the origin until he arrives, so the
+    // order's target is the only sign of where he is going; it covers a
+    // landing from the star as well as a walk on the map. A key whose spec
+    // cannot be read has no target.
+    function moveTarget(key) {
+        var spec = S.core.specialists.lookup(key).spec;
+        if (!spec) return null;
+        var orders = S.core.specialists.orders;
+        return orders.taskKind(spec) === S.GeneralTask.Move ? orders.newGrid(spec) : null;
+    }
+
+    // Whether the key's general is walking to exactly this grid. A key whose
+    // spec cannot be read is not walking.
+    function walksTo(key, grid) {
+        var t = moveTarget(key);
+        return t !== null && t === grid;
+    }
+
     // A general resting after a lost battle takes no order until the rest
     // ends, and he goes home with the map, so the map-end steps do not wait
     // on him. A key that cannot be looked up does not count as recovering,
@@ -419,15 +452,34 @@
     // runs once per candidate before any placeable test; ties keep vector
     // order through an explicit index, since the AS3 sort is not stable.
     // Without rank the vector order is kept.
-    function chooseGrids(inv, keys, avoid, rank) {
+    // An optional fifth argument opts = { near, accept } refines the choice.
+    // near(grid) -> number|null is a second sort key after rank (lower first,
+    // so the field closest to where the general belongs wins among equally
+    // good ones); it runs next to rank, before any placeable test, and a null
+    // on either side compares equal so the index decides. accept(grid) ->
+    // boolean drops a candidate before the placeable test, like a taken grid:
+    // it is neither tested nor listed in refused. Callers passing no opts get
+    // the vector order as before.
+    function chooseGrids(inv, keys, avoid, rank, opts) {
         var cands = S.core.zone.landingGrids();
-        if (typeof rank === 'function') {
+        var near = opts && typeof opts.near === 'function' ? opts.near : null;
+        var accept = opts && typeof opts.accept === 'function' ? opts.accept : null;
+        if (typeof rank === 'function' || near) {
             var scored = [];
             for (var c = 0; c < cands.length; c++) {
-                scored.push({ grid: cands[c], score: rank(cands[c]), i: c });
+                scored.push({
+                    grid: cands[c],
+                    score: typeof rank === 'function' ? rank(cands[c]) : 0,
+                    near: near ? near(cands[c]) : null,
+                    i: c
+                });
             }
             scored.sort(function (x, y) {
-                return x.score !== y.score ? x.score - y.score : x.i - y.i;
+                if (x.score !== y.score) return x.score - y.score;
+                if (typeof x.near === 'number' && typeof y.near === 'number' && x.near !== y.near) {
+                    return x.near - y.near;
+                }
+                return x.i - y.i;
             });
             cands = [];
             for (var s = 0; s < scored.length; s++) cands.push(scored[s].grid);
@@ -451,6 +503,7 @@
             var refused = [];
             for (var j = 0; j < cands.length; j++) {
                 if (has(taken, String(cands[j]))) continue;
+                if (accept && !accept(cands[j])) continue;
                 var code = S.core.specialists.orders.placeCode(spec, cands[j]);
                 if (code === 0) {
                     chosen = cands[j];
@@ -1525,6 +1578,7 @@
         clearHold:         clearHold,
         keepBusy:          keepBusy,
         waitBusy:          waitBusy,
+        reloadHold:        reloadHold,
         busyDetail:        busyDetail,
         waitSent:          waitSent,
         listHold:          listHold,
@@ -1538,6 +1592,8 @@
         onMap:             onMap,
         holderOf:          holderOf,
         movingKey:         movingKey,
+        moveTarget:        moveTarget,
+        walksTo:           walksTo,
         recovering:        recovering,
         chooseGrids:       chooseGrids,
         codesText:         codesText,

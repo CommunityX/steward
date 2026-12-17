@@ -610,6 +610,7 @@ function assertNotPlaceable(w, re) {
     });
 });
 
+// With the map width unknown no field is safe, so hops stay serial.
 t.test('Position: star generals hop one at a time, the next only once the parked one stands on his grid', function () {
     var w = starWorld([500, 501]);
     w.auto.walk = true;
@@ -716,6 +717,406 @@ t.test('Position: an unknown map width keeps the landing fields\' own order', fu
     tick(w);
     play(w);
     assert.deepStrictEqual(moveText(w), ['1.1->11']);
+});
+
+// ---- Position: safe hops together, nearest field, walkers -------------------
+
+// Map width of the geometry tests below.
+var GEO_WIDTH = 100;
+
+// The street grid of lattice cell (40 + da, 10 + db), a cell well inside the
+// map: the inverse of core.zone.latticeOf (row = a + b + 1, even rows half a
+// cell left). geoWorld checks every grid it is given against latticeOf.
+function cell(da, db) {
+    var a = 40 + da;
+    var b = 10 + db;
+    var row = a + b + 1;
+    var e = row % 2 === 0 ? 1 : 0;
+    return row * GEO_WIDTH + (a - b + e) / 2;
+}
+
+function overlaps(w, g1, g2) { return w.S.core.zone.garrisonsOverlap(g1, g2, GEO_WIDTH); }
+
+function nearness(w, g1, g2) { return w.S.core.zone.latticeDistance(g1, g2, GEO_WIDTH); }
+
+// One wave over lines [{ name, line, at }] (at 0: at the star), keys 1.1,
+// 1.2, ... in field order, with the map width set and the given landing
+// fields. The generals are w.gens in the same order.
+function geoWorld(lines, landing) {
+    var gens = lines.map(function (l, i) {
+        return AC.general({ uid: '1.' + (i + 1), name: l.name, grid: l.at || 0, army: { Rifle: 1 } });
+    });
+    var w = world({ generals: gens });
+    var wave = {};
+    lines.forEach(function (l, i) {
+        wave['1.' + (i + 1)] = { grid: l.line, target: (i + 1) * 100, army: { Rifle: 1 }, order: i + 1, name: l.name };
+    });
+    writeJson(w.fs, 'C:/b/w1.txt', wave);
+    w.mapWidth(GEO_WIDTH);
+    if (landing) w.landing(landing);
+    var grids = (landing || []).slice();
+    lines.forEach(function (l) { grids.push(l.line); if (l.at) grids.push(l.at); });
+    grids.forEach(function (g) {
+        var c = w.S.core.zone.latticeOf(g, GEO_WIDTH);
+        assert.ok(c && Math.round(c.a) === c.a && Math.round(c.b) === c.b, 'grid ' + g + ' reads a cell');
+    });
+    w.gens = gens;
+    return w;
+}
+
+// One pass with the time a read may lag after it.
+function pass(w) {
+    tick(w);
+    play(w);
+    w.t += ldr(w).READ_LAG_MS;
+}
+
+// Passes until done() holds, at most n.
+function passUntil(w, done, n, what) {
+    for (var i = 0; i < (n || 12) && !done(); i++) pass(w);
+    assert.ok(done(), what + ' (step ' + stepName(w) + ', moves ' + moveText(w).join(' ') + ')');
+}
+
+function movesOf(w, key) {
+    return moveText(w).filter(function (m) { return m.indexOf(key + '->') === 0; });
+}
+
+function assertPositionRunning(w, what) {
+    var r = w.st.run();
+    assert.strictEqual(r.status, w.S.RunStatus.Running, what + ': status ' + r.status + (r.pause ? ' (' + r.pause.message + ')' : ''));
+    assert.strictEqual(stepName(w), 'Position', what);
+}
+
+t.test('Position: two star generals whose safe fields do not overlap hop in one round', function () {
+    var la = cell(0, 0), lb = cell(12, 0), f1 = cell(-4, 0), f2 = cell(16, 0);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb }], [f1, f2]);
+    w.reach = true;
+    [la, lb].forEach(function (l) {
+        assert.strictEqual(overlaps(w, f1, l), false);
+        assert.strictEqual(overlaps(w, f2, l), false);
+    });
+    assert.strictEqual(overlaps(w, f1, f2), false);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + f1, '1.2->' + f2], 'both hop in the first round');
+    assert.ok(logged(w, new RegExp('2 hop\\(s\\): Anna \\(1\\.1\\) -> ' + f1 + ', Bert \\(1\\.2\\) -> ' + f2 +
+        ' \\(landing fields ' + f1 + ', ' + f2 + '; map width 100\\)')), 'one positioning line names both hops');
+    throughPosition(w);
+    assertSupply(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + f1, '1.2->' + f2, '1.1->' + la, '1.2->' + lb]);
+    assert.ok(!logged(w, /\[near/), 'no tag on a safe hop');
+    assert.ok(!settled(w), 'no Settle');
+});
+
+t.test('Position: of two safe landing fields the one nearer his own grid wins, though later in vector order', function () {
+    var la = cell(0, 0), lb = cell(12, 0), far = cell(-6, 0), near = cell(0, -3);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb, at: lb }], [far, near]);
+    [far, near].forEach(function (f) {
+        assert.strictEqual(overlaps(w, f, la), false);
+        assert.strictEqual(overlaps(w, f, lb), false);
+    });
+    assert.ok(nearness(w, near, la) < nearness(w, far, la), 'near is nearer');
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    throughPosition(w);
+    assertSupply(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + near, '1.1->' + la]);
+});
+
+t.test('Position: two hoppers whose nearest safe fields overlap never get both in one round', function () {
+    var la = cell(0, 0), lb = cell(10, 0), x = cell(5, 0), y = cell(6, 0), z = cell(10, 5);
+    var lines = [{ name: 'Anna', line: la }, { name: 'Bert', line: lb }];
+    var w = geoWorld(lines, [x, y, z]);
+    [x, y, z].forEach(function (f) {
+        assert.strictEqual(overlaps(w, f, la), false);
+        assert.strictEqual(overlaps(w, f, lb), false);
+    });
+    assert.strictEqual(overlaps(w, x, y), true, 'x and y overlap');
+    assert.strictEqual(overlaps(w, x, z), false, 'z is clear of x');
+    assert.ok(nearness(w, x, la) < nearness(w, y, la), 'x is nearest for Anna');
+    assert.ok(nearness(w, y, lb) < nearness(w, z, lb), 'y is nearest for Bert');
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    // Bert takes the next safe field rather than one next to Anna's.
+    assert.deepStrictEqual(moveText(w), ['1.1->' + x, '1.2->' + z]);
+    throughPosition(w);
+    assertSupply(w);
+
+    // With no other safe field Bert waits for the next round.
+    var w2 = geoWorld(lines, [x, y]);
+    startRun(w2, ['C:/b/w1.txt'], { step: w2.S.WaveStep.Position });
+    pass(w2);
+    assert.deepStrictEqual(moveText(w2), ['1.1->' + x]);
+    throughPosition(w2);
+    assertSupply(w2);
+    assert.deepStrictEqual(moveText(w2), ['1.1->' + x, '1.1->' + la, '1.2->' + y, '1.2->' + lb]);
+    assert.ok(!logged(w2, /2 hop\(s\)/), 'never both hops in one round');
+});
+
+t.test('Position: a hopper with no safe field hops alone, only once nobody walks, with its tag', function () {
+    var la = cell(0, 0), lb = cell(12, 0), u = cell(1, 1), ob = cell(12, 8);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb, at: ob }], [u]);
+    w.auto.walk = true;
+    assert.strictEqual(overlaps(w, u, la), true, 'the only field is next to Anna\'s own grid');
+    assert.strictEqual(overlaps(w, u, lb), false);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb], 'no unsafe hop in the round of a direct move');
+    for (var i = 0; i < 6; i++) pass(w);
+    assertPositionRunning(w, 'while Bert walks');
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb], 'no unsafe hop while Bert walks');
+    w.endWalk(w.gens[1]);
+    passUntil(w, function () { return movesOf(w, '1.1').length > 0; }, 4, 'Anna hops once Bert stands on his grid');
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + u]);
+    assert.ok(logged(w, new RegExp('1 hop\\(s\\): Anna \\(1\\.1\\) -> ' + u + ' \\[near own grid\\]')), 'tagged');
+    throughPosition(w, function () { w.endWalks(); });
+    assertSupply(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb, '1.1->' + u, '1.1->' + la]);
+});
+
+t.test('Position: with the map width unknown hops go one per round in the landing fields\' order', function () {
+    var la = cell(0, 0), lb = cell(12, 0), far = cell(-6, 0), near = cell(0, -3);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb }], [far, near]);
+    w.mapWidth(undefined);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + far], 'one hop, the first field in vector order');
+    throughPosition(w);
+    assertSupply(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + far, '1.1->' + la, '1.2->' + far, '1.2->' + lb]);
+    assert.ok(!logged(w, /2 hop\(s\)/), 'one hop per round');
+});
+
+t.test('Position: a general walking to his grid gets one order; a hop and other moves go while he walks', function () {
+    var la = cell(0, 0), lb = cell(20, 0), lc = cell(0, 10), x = cell(4, 0), y = cell(5, 2), ob = cell(20, 10);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb, at: ob }, { name: 'Cleo', line: lc }], [x, y]);
+    var anna = w.gens[0], bert = w.gens[1], cleo = w.gens[2];
+    w.auto.walk = true;
+    [x, y].forEach(function (f) {
+        [la, lb, lc].forEach(function (l) { assert.strictEqual(overlaps(w, f, l), false); });
+    });
+    assert.strictEqual(overlaps(w, x, y), true, 'Cleo\'s field overlaps Anna\'s');
+    assert.ok(nearness(w, x, la) < nearness(w, y, la), 'x is nearest for Anna');
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb, '1.1->' + x], 'Cleo waits: her field overlaps Anna\'s');
+    pass(w);
+    // Anna still lands on x, so x counts as taken and Cleo's field, which
+    // overlaps it, stays out of this round. Her landing itself holds no
+    // other line.
+    assert.strictEqual(moveText(w).length, 2, 'Cleo waits while Anna lands on a field next to hers');
+    w.endWalk(anna);
+    passUntil(w, function () { return movesOf(w, '1.3').length > 0; }, 4, 'Cleo hops while Bert walks');
+    assert.deepStrictEqual(moveText(w).slice(2), ['1.1->' + la, '1.3->' + y]);
+    assert.ok(bert.state.task, 'Bert still walks');
+    w.endWalk(cleo);
+    passUntil(w, function () { return movesOf(w, '1.3').length > 1; }, 4, 'Cleo moves on while Bert walks');
+    assert.deepStrictEqual(movesOf(w, '1.3'), ['1.3->' + y, '1.3->' + lc]);
+    w.endWalk(anna);
+    w.endWalk(cleo);
+    for (var i = 0; i < 4; i++) pass(w);
+    assertPositionRunning(w, 'Bert still walks');
+    assert.ok(logged(w, /Bert \(1\.2\) walking to its grid/), 'the wait names Bert');
+    assert.deepStrictEqual(movesOf(w, '1.2'), ['1.2->' + lb], 'one order to Bert');
+    w.endWalk(bert);
+    passUntil(w, function () { return stepName(w) !== 'Position'; }, 3, 'Supply after the last walk');
+    assertSupply(w);
+    assert.deepStrictEqual(movesOf(w, '1.2'), ['1.2->' + lb]);
+    assert.ok(!settled(w), 'no Settle');
+});
+
+t.test('Position: a line refused only by a walker\'s origin footprint waits, then moves once the walk ended', function () {
+    var ob = cell(0, 0), lb = cell(-4, 0), oa = cell(6, 0), la = cell(2, 0);
+    var w = geoWorld([{ name: 'Anna', line: la, at: oa }, { name: 'Bert', line: lb, at: ob }]);
+    w.reach = true;
+    w.auto.walk = true;
+    assert.strictEqual(overlaps(w, la, ob), true, 'Anna\'s line grid is in Bert\'s origin footprint');
+    assert.strictEqual(overlaps(w, la, oa), false, 'not in her own');
+    assert.strictEqual(overlaps(w, la, lb), false, 'nor in Bert\'s line grid');
+    assert.strictEqual(overlaps(w, lb, ob), false);
+    assert.strictEqual(overlaps(w, lb, oa), false);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb]);
+    for (var i = 0; i < 30; i++) pass(w);
+    assertPositionRunning(w, 'while Bert walks');
+    assert.ok(!settled(w), 'no Settle while Bert walks');
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb]);
+    w.endWalk(w.gens[1]);
+    throughPosition(w, function () { w.endWalks(); });
+    assertSupply(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb, '1.1->' + la]);
+    assert.ok(!settled(w), 'no Settle');
+});
+
+t.test('Position: a reload mid-walk sends no second order to the walker and moves the safe-parked general', function () {
+    var la = cell(0, 0), lb = cell(12, 0), x = cell(-4, 0), ob = cell(12, 8);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb, at: ob }], [x]);
+    w.auto.walk = true;
+    assert.strictEqual(overlaps(w, x, la), false);
+    assert.strictEqual(overlaps(w, x, lb), false);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + lb, '1.1->' + x]);
+    w.endWalk(w.gens[0]);
+    reloadBundle(w);
+    assert.strictEqual(stepName(w), 'Position');
+    passUntil(w, function () { return movesOf(w, '1.1').length > 1; }, 4, 'Anna moves on after the reload');
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + x, '1.1->' + la]);
+    assert.deepStrictEqual(movesOf(w, '1.2'), ['1.2->' + lb], 'no second order to Bert');
+    throughPosition(w, function () { w.endWalks(); });
+    assertSupply(w);
+    assert.deepStrictEqual(movesOf(w, '1.2'), ['1.2->' + lb]);
+});
+
+t.test('Position: passes over several minutes of walking never pause or wait on the round', function () {
+    var la = cell(0, 0), lb = cell(12, 0), oa = cell(0, 8), ob = cell(12, 8);
+    var w = geoWorld([{ name: 'Anna', line: la, at: oa }, { name: 'Bert', line: lb, at: ob }]);
+    w.auto.walk = true;
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + la, '1.2->' + lb]);
+    var end = w.t + ldr(w).ORDER_WAIT_MS + 3 * 60000;
+    while (w.t < end) {
+        pass(w);
+        assertPositionRunning(w, 'at ' + w.t);
+    }
+    assert.ok(!logged(w, /waiting to see it/), 'no round wait');
+    assert.ok(/walking to its grid/.test(w.st.current().busy.text), w.st.current().busy.text);
+    assert.strictEqual(w.orders.length, 2, 'no further order');
+    w.endWalks();
+    passUntil(w, function () { return stepName(w) !== 'Position'; }, 3, 'Supply once the walks ended');
+    assertSupply(w);
+});
+
+// ---- In flight and the reload hold ------------------------------------------
+
+function busyText(w) {
+    var b = w.st.current().busy;
+    return b ? b.text : '';
+}
+
+t.test('Position: a star general landing gets no order; the next hop keeps off his field and a direct line goes', function () {
+    var la = cell(0, 0), lb = cell(10, 0), lc = cell(0, 12), oc = cell(0, 18);
+    var x = cell(5, 0), y = cell(6, 0), z = cell(10, 5);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb }, { name: 'Cleo', line: lc, at: oc }],
+        [x, y, z]);
+    var anna = w.gens[0];
+    w.auto.land = true;
+    w.auto.walk = true;
+    assert.strictEqual(overlaps(w, x, y), true, 'y overlaps Anna\'s field');
+    assert.strictEqual(overlaps(w, x, z), false, 'z is clear of it');
+    assert.ok(nearness(w, y, lb) < nearness(w, z, lb), 'y is nearest for Bert');
+    w.land(anna, x);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w).sort(), ['1.2->' + z, '1.3->' + lc].sort(),
+        'Bert hops clear of Anna\'s field and Cleo moves in the same pass');
+    assert.deepStrictEqual(movesOf(w, '1.1'), [], 'no order to Anna while she lands');
+    throughPosition(w, function () { w.endWalks(); });
+    assertSupply(w);
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + la], 'Anna only gets her direct move');
+    assert.ok(!settled(w), 'no Settle');
+});
+
+t.test('Position: only a landing general left waits for him without a round or pause, then moves him once', function () {
+    var la = cell(0, 0), x = cell(-4, 0);
+    var w = geoWorld([{ name: 'Anna', line: la }], [x]);
+    var anna = w.gens[0];
+    w.auto.walk = true;
+    w.land(anna, x);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    for (var i = 0; i < 4; i++) {
+        pass(w);
+        assertPositionRunning(w, 'while Anna lands');
+        assert.ok(new RegExp('Anna \\(1\\.1\\) moving to ' + x).test(busyText(w)), busyText(w));
+    }
+    assert.strictEqual(w.orders.length, 0, 'no order while she lands');
+    assert.ok(!logged(w, /hop\(s\)/) && !logged(w, /waiting to see it/), 'no round');
+    w.endWalk(anna);
+    passUntil(w, function () { return movesOf(w, '1.1').length > 0; }, 3, 'Anna moves once landed');
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + la]);
+    for (i = 0; i < 3; i++) pass(w);
+    assertPositionRunning(w, 'while Anna walks');
+    w.endWalk(anna);
+    passUntil(w, function () { return stepName(w) !== 'Position'; }, 3, 'Supply after her walk');
+    assertSupply(w);
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + la]);
+});
+
+t.test('Position: a general on the map with a Move task elsewhere gets no order while it lasts; other lines go', function () {
+    var la = cell(0, 0), lb = cell(12, 0), oa = cell(0, 8), q = cell(0, 4), x = cell(12, -6);
+    var w = geoWorld([{ name: 'Anna', line: la, at: oa }, { name: 'Bert', line: lb }], [x]);
+    var anna = w.gens[0];
+    anna.state.task = { type: w.code.move, newGrid: q };
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    pass(w);
+    assert.deepStrictEqual(moveText(w), ['1.2->' + x], 'Bert hops');
+    for (var i = 0; i < 3; i++) pass(w);
+    assertPositionRunning(w, 'while Anna walks elsewhere');
+    assert.deepStrictEqual(movesOf(w, '1.1'), [], 'no order to Anna while her walk lasts');
+    assert.deepStrictEqual(movesOf(w, '1.2'), ['1.2->' + x, '1.2->' + lb], 'Bert goes on meanwhile');
+    w.endWalk(anna);
+    throughPosition(w);
+    assertSupply(w);
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + la]);
+});
+
+// The logged race: the earlier script instance sent a hop and was reloaded in
+// the same second; the game shows the hop only once the server answers.
+t.test('Position: after a reload nothing is placed until a hop sent before it can show; it is never sent twice', function () {
+    var la = cell(0, 0), lb = cell(12, 0), x = cell(-4, 0), z = cell(16, 0);
+    var w = geoWorld([{ name: 'Anna', line: la }, { name: 'Bert', line: lb }], [x, z]);
+    var anna = w.gens[0], bert = w.gens[1];
+    assert.strictEqual(overlaps(w, x, z), false);
+    w.auto.move = false;
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    tick(w);
+    play(w, function () { return movesOf(w, '1.1').length === 1; });
+    assert.deepStrictEqual(moveText(w), ['1.1->' + x], 'only Anna\'s hop went out');
+    reloadBundle(w);
+    tick(w);
+    play(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + x], 'nothing sent in the first pass after the reload');
+    assert.ok(/script reloaded/.test(busyText(w)), busyText(w));
+    w.land(anna, x);
+    w.auto.move = true;
+    w.auto.land = true;
+    w.auto.walk = true;
+    w.t += ldr(w).READ_LAG_MS;
+    throughPosition(w, function () { w.endWalks(); });
+    assertSupply(w);
+    assert.deepStrictEqual(movesOf(w, '1.1'), ['1.1->' + x, '1.1->' + la], 'one hop order to Anna');
+    var hop = movesOf(w, '1.2')[0];
+    var bx = Number(hop.split('->')[1]);
+    assert.ok(bx !== x && !overlaps(w, bx, x), 'Bert\'s hop ' + bx + ' keeps off Anna\'s field');
+    assert.ok(bert.state.grid === lb, 'Bert on his grid');
+    assert.ok(!logged(w, /PositionFailed/), 'no PositionFailed');
+});
+
+t.test('Position: the reload hold lasts READ_LAG_MS from the first pass; a fresh script never holds', function () {
+    var la = cell(0, 0), x = cell(-4, 0);
+    var w = geoWorld([{ name: 'Anna', line: la }], [x]);
+    startRun(w, ['C:/b/w1.txt'], { step: w.S.WaveStep.Position });
+    reloadBundle(w);
+    tick(w);
+    play(w);
+    assert.strictEqual(w.orders.length, 0, 'the first pass after the reload sends nothing');
+    assert.strictEqual(typeof w.st.takeoverAge(), 'number');
+    w.t += ldr(w).READ_LAG_MS - 1;
+    tick(w);
+    play(w);
+    assert.strictEqual(w.orders.length, 0, 'still held just before READ_LAG_MS');
+    w.t += 1;
+    tick(w);
+    play(w);
+    assert.deepStrictEqual(moveText(w), ['1.1->' + x], 'sends READ_LAG_MS after the first pass');
+
+    var f = geoWorld([{ name: 'Anna', line: la }], [x]);
+    startRun(f, ['C:/b/w1.txt'], { step: f.S.WaveStep.Position });
+    tick(f);
+    play(f);
+    assert.strictEqual(f.st.takeoverAge(), null);
+    assert.deepStrictEqual(moveText(f), ['1.1->' + x], 'a fresh script sends on its first pass');
 });
 
 t.test('Position: a line grid that is a free landing field moves directly', function () {
